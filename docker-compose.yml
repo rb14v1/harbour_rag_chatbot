@@ -28,7 +28,7 @@ services:
       - ollama
 
   ollama:
-    image: ollama/ollama
+    image: ollama/ollama:0.12.6
     ports:
       - 11435:11434
     volumes:
@@ -50,7 +50,7 @@ services:
     #   /bin/sh -c "ollama pull llama3 && ollama serve"
   
   db:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:0.8.1-pg16
     ports:
       - "5432:5432"
     volumes:
@@ -111,7 +111,7 @@ services:
   # Set BACKUP_OFFSITE_REMOTE (rclone remote:path, e.g. offsite:my-backup-bucket/ragbot)
   # and the RCLONE_CONFIG_OFFSITE_* variables in .env.
   db-backup-offsite:
-    image: rclone/rclone:latest
+    image: rclone/rclone:1.71.0
     depends_on:
       - db-backup
       - db-basebackup
