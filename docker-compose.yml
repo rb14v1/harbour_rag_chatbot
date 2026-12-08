@@ -56,6 +56,7 @@ services:
     volumes:
       - dev-db-data:/var/lib/postgresql/data
       - dev-db-wal:/wal
+      - dev-db-socket:/var/run/postgresql
     command: >
       postgres -c wal_level=replica -c archive_mode=on
       -c "archive_command=test ! -f /wal/%f && cp %p /wal/%f"
@@ -80,25 +81,66 @@ services:
       - BACKUP_KEEP_WEEKS=5
       - BACKUP_KEEP_MONTHS=6
 
-  # Copies backups and archived WAL to a separate storage account/region.
-  # Set BACKUP_OFFSITE_REMOTE (rclone remote:path) and the matching RCLONE_CONFIG_* variables.
+  # Daily physical base backup (pg_basebackup) for point-in-time recovery.
+  # The archived WAL in dev-db-wal is replayed on top of one of these base backups.
+  # Base backups and WAL are kept for 35 days so any point in the last 30 days is recoverable.
+  # Connects over the shared unix socket (local replication is trusted by the image's pg_hba.conf).
+  db-basebackup:
+    image: pgvector/pgvector:pg16
+    depends_on:
+      - db
+    entrypoint: /bin/sh
+    command: >
+      -c "while true; do
+      until pg_isready -h /var/run/postgresql -U devuser; do sleep 5; done;
+      ts=$$(date +%Y%m%dT%H%M%S);
+      if pg_basebackup -h /var/run/postgresql -U devuser -D /basebackups/base-$$ts -Ft -z -X stream --checkpoint=fast; then
+      echo \"base backup base-$$ts completed\";
+      find /basebackups -mindepth 1 -maxdepth 1 -type d -name 'base-*' -mtime +35 -exec rm -rf {} +;
+      find /wal -type f -mtime +35 -delete;
+      else
+      echo \"base backup base-$$ts FAILED\" >&2; rm -rf /basebackups/base-$$ts;
+      fi;
+      sleep 86400; done"
+    volumes:
+      - dev-db-socket:/var/run/postgresql
+      - dev-db-basebackups:/basebackups
+      - dev-db-wal:/wal
+
+  # Copies dumps, base backups and archived WAL to a separate storage account/region.
+  # Set BACKUP_OFFSITE_REMOTE (rclone remote:path, e.g. offsite:my-backup-bucket/ragbot)
+  # and the RCLONE_CONFIG_OFFSITE_* variables in .env.
   db-backup-offsite:
     image: rclone/rclone:latest
     depends_on:
       - db-backup
+      - db-basebackup
     entrypoint: /bin/sh
     command: >
-      -c "while true; do
+      -c "if [ -z \"$${BACKUP_OFFSITE_REMOTE}\" ]; then
+      echo 'BACKUP_OFFSITE_REMOTE is not set; backups are NOT being copied offsite' >&2; exit 1; fi;
+      while true; do
       rclone sync /backups $${BACKUP_OFFSITE_REMOTE}/dumps &&
-      rclone sync /wal $${BACKUP_OFFSITE_REMOTE}/wal;
+      rclone sync /basebackups $${BACKUP_OFFSITE_REMOTE}/base &&
+      rclone sync /wal $${BACKUP_OFFSITE_REMOTE}/wal ||
+      echo 'offsite backup sync FAILED' >&2;
       sleep 86400; done"
     volumes:
       - dev-db-backups:/backups:ro
+      - dev-db-basebackups:/basebackups:ro
       - dev-db-wal:/wal:ro
     environment:
-      - BACKUP_OFFSITE_REMOTE=${BACKUP_OFFSITE_REMOTE}
+      - BACKUP_OFFSITE_REMOTE=${BACKUP_OFFSITE_REMOTE:-}
+      - RCLONE_CONFIG_OFFSITE_TYPE=${RCLONE_CONFIG_OFFSITE_TYPE:-}
+      - RCLONE_CONFIG_OFFSITE_PROVIDER=${RCLONE_CONFIG_OFFSITE_PROVIDER:-}
+      - RCLONE_CONFIG_OFFSITE_ACCESS_KEY_ID=${RCLONE_CONFIG_OFFSITE_ACCESS_KEY_ID:-}
+      - RCLONE_CONFIG_OFFSITE_SECRET_ACCESS_KEY=${RCLONE_CONFIG_OFFSITE_SECRET_ACCESS_KEY:-}
+      - RCLONE_CONFIG_OFFSITE_REGION=${RCLONE_CONFIG_OFFSITE_REGION:-}
+      - RCLONE_CONFIG_OFFSITE_ENDPOINT=${RCLONE_CONFIG_OFFSITE_ENDPOINT:-}
 
 volumes:
+  dev-db-socket:
+  dev-db-basebackups:
   dev-db-wal:
   dev-db-backups:
   dev-db-data:
