@@ -46,11 +46,35 @@ The compose file defines named volumes for persisting data across container rest
 The `db-backup` service takes a daily `pg_dump` of the database into the `dev-db-backups` volume and keeps backups for 30 days (`BACKUP_KEEP_DAYS=30`).
 In production, the backup target must be in a separate region/storage account from the primary database (e.g. sync the backups volume to remote object storage), and PITR (WAL archiving or the managed-database equivalent) must be enabled.
 
-Restore procedure (test at least once before go-live):
+Point-in-time recovery (PITR):
+- The `db` service archives every WAL segment to the `dev-db-wal` volume (`archive_mode=on`).
+- The `db-basebackup` service takes a daily physical base backup with `pg_basebackup` (tar, gzip, WAL streamed) into the `dev-db-basebackups` volume. Base backups and archived WAL older than 35 days are pruned, so any point in the last 30 days can be recovered.
+
+Offsite copies:
+- The `db-backup-offsite` service syncs `/backups` (dumps), `/basebackups` (base backups) and `/wal` (archived WAL) to `BACKUP_OFFSITE_REMOTE` once a day using rclone.
+- Set `BACKUP_OFFSITE_REMOTE` (e.g. `offsite:<bucket>/<path>`) and the `RCLONE_CONFIG_OFFSITE_*` variables in `.env` (see `.env.example`). The bucket/storage account must be in a different region or storage account from the primary database. If `BACKUP_OFFSITE_REMOTE` is not set, the service exits with an error instead of silently keeping backups on the same host.
+
+Restore procedure from a logical dump (test at least once before go-live):
 1. Stop the app: `docker compose stop project`.
 2. List backups: `docker compose run --rm db-backup ls /backups/daily`.
 3. Restore: `docker compose run --rm db-backup sh -c "zcat /backups/last/devdb-latest.sql.gz | psql -h db -U devuser -d devdb"`.
 4. Start the app: `docker compose start project` and verify data.
+
+PITR restore procedure (test at least once before go-live):
+1. Stop the app and database: `docker compose stop project db-basebackup db`.
+2. If restoring from the offsite copy, pull it back first: `docker compose run --rm --entrypoint sh db-backup-offsite -c 'rclone copy $BACKUP_OFFSITE_REMOTE/base /restore/base && rclone copy $BACKUP_OFFSITE_REMOTE/wal /restore/wal'` (mount a writable `/restore` volume for this step).
+3. Pick the newest base backup taken *before* the target time: `docker compose run --rm --entrypoint ls db-basebackup /basebackups`.
+4. Move the current data directory aside and unpack the base backup into an empty `dev-db-data` volume:
+   `docker compose run --rm --entrypoint sh db -c "mkdir -p /var/lib/postgresql/data.old && mv /var/lib/postgresql/data/* /var/lib/postgresql/data.old/ 2>/dev/null; tar -xzf /basebackups/base-<ts>/base.tar.gz -C /var/lib/postgresql/data && tar -xzf /basebackups/base-<ts>/pg_wal.tar.gz -C /var/lib/postgresql/data/pg_wal && chown -R postgres:postgres /var/lib/postgresql/data && chmod 700 /var/lib/postgresql/data"` (add `-v <project>_dev-db-basebackups:/basebackups` to this command so the base backups are mounted).
+5. Configure recovery: append `restore_command = 'cp /wal/%f %p'` and `recovery_target_time = '<YYYY-MM-DD HH:MM:SS+00>'` to `/var/lib/postgresql/data/postgresql.auto.conf` and create an empty `/var/lib/postgresql/data/recovery.signal`.
+6. Start the database: `docker compose start db` and watch `docker compose logs -f db` until it reports `recovery stopping before ...` / `archive recovery complete`. Then run `SELECT pg_wal_replay_resume();` if the server is paused at the target.
+7. Remove `recovery_target_time` from `postgresql.auto.conf`, start the app and `db-basebackup` again (`docker compose start project db-basebackup`), verify the data and take a fresh base backup.
+
+Restore test log (a restore must be tested before go-live and at least once a year after that; add one row per test):
+
+| Date | Performed by | Type (dump / PITR) | Backup used | Target time | Result / notes |
+|------|--------------|--------------------|-------------|-------------|----------------|
+| _not yet performed_ | | | | | |
 
 ## Build and start
 To run this project locally:
