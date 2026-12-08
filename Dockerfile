@@ -1,4 +1,4 @@
-FROM python:3-slim
+FROM python:3.12.12-slim-bookworm
 
 ENV PYTHONUNBUFFERED 1
 ENV PATH="/py/bin:$PATH"
